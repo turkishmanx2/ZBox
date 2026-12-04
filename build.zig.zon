@@ -1,0 +1,16 @@
+.{
+    .name = .zbox,
+    .version = "0.1.0",
+    .fingerprint = 0xd22e0ecc7ccac7b2,
+    .minimum_zig_version = "0.17.0",
+    .dependencies = .{},
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "src",
+        "csrc",
+        "include",
+        "README.md",
+        "LICENSE",
+    },
+}
