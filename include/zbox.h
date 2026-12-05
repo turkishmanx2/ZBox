@@ -64,6 +64,24 @@ int zbox_copy_file(const char *src, const char *dst);
 /* Fill `buf` with current working directory. Returns buf or NULL. */
 char *zbox_getcwd(char *buf, size_t size);
 
+/* Flat view of struct statvfs. */
+typedef struct {
+    unsigned long f_bsize;
+    unsigned long f_frsize;
+    unsigned long f_blocks;
+    unsigned long f_bfree;
+    unsigned long f_bavail;
+    unsigned long f_files;
+    unsigned long f_ffree;
+    unsigned long f_namemax;
+} ZBoxStatvfs;
+
+/* statvfs(2). Returns 0 on success, -1 on error. */
+int zbox_statvfs(const char *path, ZBoxStatvfs *out);
+
+/* Number of online CPUs (>=1). */
+long zbox_nproc(void);
+
 const char *zbox_version(void);
 
 /* ---------------- pure-C applets (applets_c.c) ---------------- */

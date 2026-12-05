@@ -6,11 +6,11 @@ kullanıcı-uzayı (userspace) araç kutusudur. **Zig** dili ile yazılmıştır
 - Uygulama (applet) çekirdeği ve iş mantığı **Zig** ile,
 - bir C API katmanı (`csrc/`, `include/zbox.h`) ile libc'ye ince bir köprü,
 - tamamen C ile yazılmış küçük applet'ler (`csrc/applets_c.c`),
-- Zig'in gömülü clang'i ile C kaynaklarının derlenmesi,
+- Zig'in gömülü clang'i ile C kaynakları derlenerek,
 
 ...tek bir `zbox` ikili dosyası (binary) içinde birleştirilir.
 
-> Durum: **v0.1.0**. Şimdilik **temel Linux komutları** bulunmaktadır.
+> Durum: **v0.1.0**.
 
 ## Derleme
 
@@ -43,7 +43,7 @@ zbox-<applet> [args...]      # zbox-cat dosya
 <applet> [args...]           # applet adıyla sembolik link (symlink) ile
 ```
 
-ZBox-seviyesi seçenekler:
+ZBox seçenekler:
 
 ```sh
 zbox --list          # tüm applet'leri listele
@@ -93,20 +93,26 @@ sh scripts/verify-static.sh               # `ldd` static kontrolü + smoke test
 > `-Dstatic`, sistemde `libc.a` gerekir) ya da `zig build static` kullanın.
 > **musl** hedefi dinamik ve statik çalışır; musl statik varsayılandır.
 
-## Applet'ler
+## Applet'ler (v0.1.0, 67 applet)
 
 **Dosya/dizin:** `cat` `cp` `ls` `ln` `mkdir` `mv` `pwd` `readlink`
-`realpath` `rm` `rmdir` `sync` `touch` `chmod` `chown`
+`realpath` `rm` `rmdir` `sync` `touch` `chmod` `chown` `chgrp`
+`stat` `du` `df` `mktemp` `unlink` `mkfifo`
 
 **Metin/akış:** `echo` `printf` `head` `tail` `wc` `grep` `sort` `uniq`
-`tr` `tee` `seq` `clear`
+`tr` `tee` `seq` `clear` `tac` `rev` `nl` `fold` `cut` `paste` `base64`
+`strings`
+
+**Checksum:** `md5sum` `sha1sum` `sha256sum`
 
 **Sistem/çevre:** `true` `false` `sleep` `yes` `uname` `hostname` `whoami`
-`id` `env` `printenv` `date` `kill` `sync`
+`id` `env` `printenv` `date` `kill` `killall` `sync` `nproc` `tty`
+
+**Süreç/yardımcı:** `kill` `killall` `expr` `xargs`
 
 **Yol:** `basename` `dirname`
 
-**Arama:** `find` `test` `[`
+**Arama/test:** `find` `test` `[`
 
 **C ile yazılan applet'ler:** `true` `false` `yes` `sleep` `basename`
 `dirname` `uname` `hostname` `whoami` `date` `printenv` (geri kalanı Zig).
@@ -114,7 +120,8 @@ sh scripts/verify-static.sh               # `ldd` static kontrolü + smoke test
 Tam liste: `zbox --list`. `test`/`[` temel dosya/string/sayı testlerini
 destekler; `chmod` octal + basit sembolik modlar; `grep` substring eşleme
 (henüz regex motoru yok); `find` `-name` (glob) + `-type`; `kill` sinyal
-adları/numaraları.
+adları/numaraları; checksum'lar Zig `std.crypto` ile (MD5/SHA-1/SHA-256);
+`xargs` `fork`+`execvp`+`waitpid`.
 
 ## Mimari
 

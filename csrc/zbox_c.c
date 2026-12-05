@@ -10,9 +10,11 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <sys/types.h>
 #include <time.h>
 #include <unistd.h>
+#include <stdio.h>
 
 #ifndef PATH_MAX
 #define PATH_MAX 4096
@@ -228,4 +230,24 @@ done:
 
 char *zbox_getcwd(char *buf, size_t size) {
     return getcwd(buf, size);
+}
+
+int zbox_statvfs(const char *path, ZBoxStatvfs *out) {
+    struct statvfs v;
+    if (statvfs(path, &v) != 0) return -1;
+    out->f_bsize  = (unsigned long)v.f_bsize;
+    out->f_frsize = (unsigned long)v.f_frsize;
+    out->f_blocks = (unsigned long)v.f_blocks;
+    out->f_bfree  = (unsigned long)v.f_bfree;
+    out->f_bavail = (unsigned long)v.f_bavail;
+    out->f_files  = (unsigned long)v.f_files;
+    out->f_ffree  = (unsigned long)v.f_ffree;
+    out->f_namemax= (unsigned long)v.f_namemax;
+    return 0;
+}
+
+long zbox_nproc(void) {
+    long n = sysconf(_SC_NPROCESSORS_ONLN);
+    if (n < 1) n = 1;
+    return n;
 }
