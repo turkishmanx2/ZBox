@@ -1,4 +1,18 @@
-*.zig
-node_modules/
+# Zig build artifacts
 zig-out/
 .zig-cache/
+zig-cache/
+
+# object files / archives
+*.o
+*.a
+*.so
+
+# local dependencies
+node_modules/
+
+# OS / editor noise
+.DS_Store
+*.swp
+
+# NOTE: never ignore *.zig or *.c sources!
