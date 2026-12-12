@@ -184,6 +184,7 @@ fn installSymlinks(alloc: std.mem.Allocator, dir: []const u8) u8 {
     _ = sys.mkdir(zdir, 0o755);
 
     var count: usize = 0;
+    var rc: u8 = 0;
     // symlink for every applet + zbox itself
     const names = blk: {
         var list = alloc.alloc([]const u8, applets_mod.applets.len + 1) catch return 1;
@@ -201,9 +202,18 @@ fn installSymlinks(alloc: std.mem.Allocator, dir: []const u8) u8 {
         defer alloc.free(linkpath);
         const zlink = sys.z(alloc, linkpath) orelse continue;
         defer alloc.free(zlink);
-        _ = sys.unlink(zlink); // replace existing
-        if (sys.symlink(zself, zlink) == 0) count += 1;
+        if (sys.statPath(alloc, linkpath, false)) |st| {
+            // Replace old symlinks only; never unlink regular files,
+            // directories, sockets, FIFOs, or device nodes in a bin directory.
+            if (!sys.isLnk(st.mode)) {
+                u.errf("zbox: {s}: not replacing existing non-symlink\n", .{linkpath});
+                rc = 1;
+                continue;
+            }
+            _ = sys.unlink(zlink);
+        }
+        if (sys.symlink(zself, zlink) == 0) count += 1 else rc = 1;
     }
     u.outf("installed {d} symlinks in {s} -> {s}\n", .{ count, dir, selfpath });
-    return 0;
+    return rc;
 }

@@ -110,7 +110,7 @@ fn appletPrintf(args: Args, alloc: Allocator) u8 {
     defer buf.deinit(std.heap.c_allocator);
     const a = std.heap.c_allocator;
 
-    // reuse format args cyclically (POSIX printf behavior)
+    // Repeat the format while arguments remain (POSIX printf behavior).
     while (true) {
         const start_argi = argi;
         printfOnce(&buf, a, fmt, fargs, &argi);
@@ -123,9 +123,19 @@ fn appletPrintf(args: Args, alloc: Allocator) u8 {
     return 0;
 }
 
+fn printfUint(arg: []const u8) u64 {
+    if (u.parseUint(arg)) |v| return v;
+    // Match conventional printf integer conversion: negative values are
+    // interpreted modulo 2^64 for unsigned output. Never panic on @intCast.
+    if (u.parseInt(arg)) |v| {
+        if (v < 0) return @bitCast(v);
+    }
+    return 0;
+}
+
 fn nextArg(fargs: Args, argi: *usize) []const u8 {
-    if (fargs.len == 0) return "";
-    const s = fargs[argi.* % fargs.len];
+    if (argi.* >= fargs.len) return "";
+    const s = fargs[argi.*];
     argi.* += 1;
     return s;
 }
@@ -183,22 +193,22 @@ fn printfOnce(buf: *std.ArrayList(u8), alloc: Allocator, fmt: []const u8, fargs:
                 buf.appendSlice(alloc, s) catch {};
             },
             'u' => {
-                const v: u64 = @intCast(u.parseInt(arg) orelse 0);
+                const v = printfUint(arg);
                 const s = std.fmt.bufPrint(&tmp, "{d}", .{v}) catch "";
                 buf.appendSlice(alloc, s) catch {};
             },
             'x' => {
-                const v: u64 = @intCast(u.parseInt(arg) orelse 0);
+                const v = printfUint(arg);
                 const s = std.fmt.bufPrint(&tmp, "{x}", .{v}) catch "";
                 buf.appendSlice(alloc, s) catch {};
             },
             'X' => {
-                const v: u64 = @intCast(u.parseInt(arg) orelse 0);
+                const v = printfUint(arg);
                 const s = std.fmt.bufPrint(&tmp, "{X}", .{v}) catch "";
                 buf.appendSlice(alloc, s) catch {};
             },
             'o' => {
-                const v: u64 = @intCast(u.parseInt(arg) orelse 0);
+                const v = printfUint(arg);
                 const s = std.fmt.bufPrint(&tmp, "{o}", .{v}) catch "";
                 buf.appendSlice(alloc, s) catch {};
             },
@@ -339,6 +349,16 @@ fn appletLs(args: Args, alloc: Allocator) u8 {
 }
 
 fn lsPath(alloc: Allocator, path: []const u8, opts: *const LsOpts, display_root: []const u8) !void {
+    if (opts.recursive) {
+        const lstat_path = trimTrailingSlashes(path);
+        if (sys.statPath(alloc, lstat_path, false)) |st_lnk| {
+            if (sys.isLnk(st_lnk.mode)) {
+                const name = u.baseName(lstat_path);
+                printEntry(alloc, name, lstat_path, &st_lnk, opts);
+                return;
+            }
+        }
+    }
     const st = sys.statPath(alloc, path, true) orelse return error.StatFailed;
     if (!sys.isDir(st.mode)) {
         printEntry(alloc, display_root, path, &st, opts);
@@ -372,7 +392,9 @@ fn lsPath(alloc: Allocator, path: []const u8, opts: *const LsOpts, display_root:
         for (visible.items) |nm| {
             const full = u.pathJoin(alloc, path, nm) orelse continue;
             defer alloc.free(full);
-            const cst = sys.statPath(alloc, full, true) orelse continue;
+            // Do not follow symlinks (including symlinked directories) while
+            // recursing. This avoids escaping the root and directory cycles.
+            const cst = sys.statPath(alloc, full, false) orelse continue;
             if (sys.isDir(cst.mode)) {
                 u.outf("\n{s}:\n", .{full});
                 lsPath(alloc, full, opts, full) catch {};
@@ -537,26 +559,40 @@ fn appletCp(args: Args, alloc: Allocator) u8 {
 }
 
 fn cpOne(alloc: Allocator, src: []const u8, dest: []const u8, opts: *const CpOpts) bool {
-    const st = sys.statPath(alloc, src, true) orelse {
+    const src_stat_path = if (opts.recursive) trimTrailingSlashes(src) else src;
+    const st = sys.statPath(alloc, src_stat_path, !opts.recursive) orelse {
         u.failPath("cp", src, "cannot stat");
         return false;
     };
+
+    if (std.mem.eql(u8, src, dest)) {
+        u.failPath("cp", src, "source and destination are the same file");
+        return false;
+    }
+
+    // Recursive copies preserve symlinks instead of following links outside
+    // the source tree or recursing into symlinked directories.
+    if (sys.isLnk(st.mode)) return cpSymlink(alloc, src_stat_path, dest, opts.force, opts.verbose);
 
     if (sys.isDir(st.mode)) {
         if (!opts.recursive) {
             u.failPath("cp", src, "omitting directory (use -r)");
             return false;
         }
-        // create dest dir
-        const zdest = sys.z(alloc, dest) orelse return false;
-        defer alloc.free(zdest);
-        _ = sys.mkdir(zdest, st.mode & 0o7777);
-        // copy children
+        if (destinationInsideSource(alloc, src, dest)) {
+            u.failPath("cp", src, "cannot copy a directory into itself");
+            return false;
+        }
+        // Snapshot first; never let newly-created destination entries feed recursion.
         const names = sys.listDir(alloc, src) orelse {
             u.failPath("cp", src, "cannot read directory");
             return false;
         };
         defer sys.freeNames(alloc, names);
+        // create dest dir
+        const zdest = sys.z(alloc, dest) orelse return false;
+        defer alloc.free(zdest);
+        _ = sys.mkdir(zdest, st.mode & 0o7777);
         var ok = true;
         for (names) |nm| {
             const child_src = u.pathJoin(alloc, src, nm) orelse continue;
@@ -568,25 +604,150 @@ fn cpOne(alloc: Allocator, src: []const u8, dest: []const u8, opts: *const CpOpt
         return ok;
     }
 
-    // regular file
+    if (!sys.isReg(st.mode)) {
+        u.failPath("cp", src, "not a regular file, directory, or symlink");
+        return false;
+    }
+
+    // Never truncate an alias of the source (same inode, hardlink, symlink).
+    if (destAliasesSource(alloc, dest, st)) {
+        u.failPath("cp", src, "source and destination are the same file");
+        return false;
+    }
+
     if (!sys.copyFile(alloc, src, dest)) {
-        if (opts.force) {
-            // try removing dest then retry
-            if (sys.z(alloc, dest)) |zd| {
-                _ = sys.unlink(zd);
-                alloc.free(zd);
+        if (opts.force and !destAliasesSource(alloc, dest, st)) {
+            // Try removing an existing destination and retry once. Source
+            // aliasing is checked first; invalid source contents are not a
+            // reason to delete an existing output.
+            if (u.readFile(alloc, src)) |src_probe| {
+                alloc.free(src_probe);
+                if (sys.z(alloc, dest)) |zd| {
+                    _ = sys.unlink(zd);
+                    alloc.free(zd);
+                }
+                if (sys.copyFile(alloc, src, dest)) {
+                    if (opts.verbose) u.outf("'{s}' -> '{s}'\n", .{ src, dest });
+                    return true;
+                }
             }
-            if (!sys.copyFile(alloc, src, dest)) {
-                u.failPath("cp", src, "cannot copy");
-                return false;
-            }
-        } else {
-            u.failPath("cp", src, "cannot copy");
-            return false;
         }
+        u.failPath("cp", src, "cannot copy");
+        return false;
     }
     if (opts.verbose) u.outf("'{s}' -> '{s}'\n", .{ src, dest });
     return true;
+}
+
+fn trimTrailingSlashes(path: []const u8) []const u8 {
+    var trimmed = path;
+    while (trimmed.len > 1 and trimmed[trimmed.len - 1] == '/') trimmed = trimmed[0 .. trimmed.len - 1];
+    return trimmed;
+}
+
+fn statAliasesSource(st: *const sys.ZBoxStat, other: *const sys.ZBoxStat) bool {
+    return st.dev == other.dev and st.ino == other.ino;
+}
+
+fn destAliasesSource(alloc: Allocator, dest: []const u8, src_st: sys.ZBoxStat) bool {
+    if (sys.statPath(alloc, dest, true)) |dst| {
+        if (statAliasesSource(&src_st, &dst)) return true;
+    }
+    if (sys.statPath(alloc, dest, false)) |dst| {
+        if (statAliasesSource(&src_st, &dst)) return true;
+    }
+    return false;
+}
+
+fn cpSymlink(alloc: Allocator, src: []const u8, dest: []const u8, force: bool, verbose: bool) bool {
+    if (std.mem.eql(u8, src, dest)) {
+        u.failPath("cp", src, "source and destination are the same file");
+        return false;
+    }
+
+    const zsrc = sys.z(alloc, src) orelse return false;
+    defer alloc.free(zsrc);
+    var linkbuf: [sys.PATH_MAX]u8 = undefined;
+    const n = sys.readlink(zsrc, &linkbuf, linkbuf.len);
+    if (n < 0 or @as(usize, @intCast(n)) >= linkbuf.len) {
+        u.failPath("cp", src, "cannot read symlink");
+        return false;
+    }
+    const ztarget = sys.z(alloc, linkbuf[0..@intCast(n)]) orelse return false;
+    defer alloc.free(ztarget);
+    const zdest = sys.z(alloc, dest) orelse return false;
+    defer alloc.free(zdest);
+
+    if (sys.statPath(alloc, dest, false) != null) {
+        if (!force) {
+            u.failPath("cp", src, "cannot copy");
+            return false;
+        }
+        // Do not unlink the source when invoked as `cp -r link link`.
+        if (sys.statPath(alloc, src, false)) |src_st| {
+            if (sys.statPath(alloc, dest, false)) |dst_st| {
+                if (statAliasesSource(&src_st, &dst_st)) {
+                    u.failPath("cp", src, "source and destination are the same file");
+                    return false;
+                }
+            }
+        }
+        _ = sys.unlink(zdest);
+    }
+
+    if (sys.symlink(ztarget, zdest) != 0) {
+        u.failPath("cp", src, "cannot copy symlink");
+        return false;
+    }
+    if (verbose) u.outf("'{s}' -> '{s}'\n", .{ src, dest });
+    return true;
+}
+
+/// Return true when `target` is `root` or lies beneath `root`. Both paths are
+/// canonicalized as far as possible without requiring the final component to
+/// exist. Symlinks in existing parents are resolved by realpath(3).
+fn destinationInsideSource(alloc: Allocator, root: []const u8, target: []const u8) bool {
+    const root_real = canonicalPath(alloc, root) orelse return false;
+    defer alloc.free(root_real);
+    const target_real = canonicalPath(alloc, target) orelse return false;
+    defer alloc.free(target_real);
+    return pathInside(root_real, target_real);
+}
+
+fn realPathExisting(alloc: Allocator, path: []const u8) ?[]u8 {
+    const zpath = sys.z(alloc, path) orelse return null;
+    defer alloc.free(zpath);
+    var buf: [sys.PATH_MAX]u8 = undefined;
+    if (sys.realpath(zpath, &buf)) |p| {
+        return alloc.dupe(u8, std.mem.span(p)) catch null;
+    }
+    return null;
+}
+
+fn canonicalPath(alloc: Allocator, path: []const u8) ?[]const u8 {
+    if (realPathExisting(alloc, path)) |p| return p;
+
+    // Canonicalize the existing parent, then append the final component.
+    const parent_tmp = u.dirName(alloc, path);
+    defer if (parent_tmp.ptr != path.ptr) alloc.free(parent_tmp);
+    const base = u.baseName(path);
+    if (base.len == 0) return realPathExisting(alloc, ".");
+    const parent_real = realPathExisting(alloc, if (parent_tmp.len == 0) "." else parent_tmp) orelse return null;
+    defer alloc.free(parent_real);
+    if (std.mem.eql(u8, base, ".") or std.mem.eql(u8, base, "..")) {
+        // Parent itself contains a dot component; fall back to lexical checks.
+        return alloc.dupe(u8, path) catch null;
+    }
+    return u.pathJoin(alloc, parent_real, base) orelse null;
+}
+
+fn pathInside(root: []const u8, path: []const u8) bool {
+    if (std.mem.eql(u8, root, path)) return true;
+    if (root.len == 1 and root[0] == '/') return path.len > 0 and path[0] == '/';
+    if (root.len == 0 or path.len <= root.len) return false;
+    if (!std.mem.startsWith(u8, path, root)) return false;
+    if (root[root.len - 1] == '/') return true;
+    return path[root.len] == '/';
 }
 
 // ============================ mv ============================
@@ -648,18 +809,46 @@ fn mvOne(alloc: Allocator, src: []const u8, dest: []const u8) bool {
     const zdest = sys.z(alloc, dest) orelse return false;
     defer alloc.free(zdest);
 
+    const errno_ptr = sys.__errno_location();
+    errno_ptr.* = 0;
     if (sys.rename(zsrc, zdest) == 0) return true;
+    const rename_errno = errno_ptr.*;
+
+    // Only EXDEV (cross-device link) justifies copy+remove. Every other
+    // rename error must leave source and destination untouched; in particular,
+    // never recursively merge into an existing non-empty destination.
+    if (rename_errno != sys.EXDEV) {
+        u.failPath("mv", src, "cannot move");
+        return false;
+    }
 
     // cross-filesystem fallback: copy + remove
-    const st = sys.statPath(alloc, src, true) orelse {
+    const st = sys.statPath(alloc, src, false) orelse {
         u.failPath("mv", src, "cannot stat");
         return false;
     };
     if (sys.isDir(st.mode)) {
+        // Cross-device directory moves are conservative: require an absent
+        // destination rather than merging into or replacing existing content.
+        if (sys.statPath(alloc, dest, false) != null or sys.statPath(alloc, dest, true) != null) {
+            u.failPath("mv", src, "cannot move over existing destination");
+            return false;
+        }
         var opts = CpOpts{ .recursive = true, .force = true };
         if (!cpOne(alloc, src, dest, &opts)) return false;
-        _ = rmRf(alloc, src);
+        if (!rmRf(alloc, src)) return false; // copy succeeded; preserve source on remove failure?
         return true;
+    }
+    if (sys.isLnk(st.mode)) {
+        // Preserve symlinks across filesystems instead of copying their target.
+        var opts = CpOpts{ .recursive = true, .force = true };
+        if (!cpOne(alloc, src, dest, &opts)) return false;
+        _ = sys.unlink(zsrc);
+        return true;
+    }
+    if (!sys.isReg(st.mode)) {
+        u.failPath("mv", src, "cannot move special file");
+        return false;
     }
     if (!sys.copyFile(alloc, src, dest)) {
         u.failPath("mv", src, "cannot move");
@@ -701,6 +890,22 @@ fn appletRm(args: Args, alloc: Allocator) u8 {
 
     var rc: u8 = 0;
     for (operands.items) |path| {
+        const trimmed_path = trimTrailingSlashes(path);
+        // lstat(3) follows a symlink when the user adds a trailing slash.
+        // Check the link itself first so `rm -r link/` cannot erase a target.
+        if (sys.statPath(alloc, trimmed_path, false)) |st_lnk| {
+            if (sys.isLnk(st_lnk.mode)) {
+                if (sys.z(alloc, trimmed_path)) |z| {
+                    const unlink_rc = sys.unlink(z);
+                    alloc.free(z);
+                    if (unlink_rc == 0) {
+                        if (verbose) u.outf("removed '{s}'\n", .{trimmed_path});
+                    } else if (!force) rc = 1;
+                } else if (!force) rc = 1;
+                continue;
+            }
+        }
+
         const st = sys.statPath(alloc, path, false);
         if (st == null) {
             if (!force) {
@@ -715,21 +920,56 @@ fn appletRm(args: Args, alloc: Allocator) u8 {
                 rc = 1;
                 continue;
             }
+            if (dangerousRecursiveRemove(alloc, path)) {
+                u.failPath("rm", path, "refusing dangerous recursive removal");
+                rc = 1;
+                continue;
+            }
             if (rmRf(alloc, path)) {
                 if (verbose) u.outf("removed '{s}'\n", .{path});
             } else rc = 1;
         } else {
             const z = sys.z(alloc, path) orelse continue;
-            defer alloc.free(z);
             if (sys.unlink(z) == 0) {
                 if (verbose) u.outf("removed '{s}'\n", .{path});
             } else if (!force) rc = 1;
+            alloc.free(z);
         }
     }
     return rc;
 }
 
+fn dangerousRecursiveRemove(alloc: Allocator, path: []const u8) bool {
+    if (path.len == 0) return true;
+    var trimmed = path;
+    while (trimmed.len > 1 and trimmed[trimmed.len - 1] == '/') trimmed = trimmed[0 .. trimmed.len - 1];
+
+    const base = u.baseName(trimmed);
+    if (std.mem.eql(u8, base, ".") or std.mem.eql(u8, base, "..")) return true;
+
+    var only_slashes = trimmed.len > 0;
+    for (trimmed) |c| {
+        if (c != '/') {
+            only_slashes = false;
+            break;
+        }
+    }
+    if (only_slashes) return true;
+
+    // Refuse recursive removal of the filesystem root, including `.` when
+    // invoked from `/`. realpath is checked as an additional safeguard.
+    if (sys.z(alloc, trimmed)) |zpath| {
+        defer alloc.free(zpath);
+        var buf: [sys.PATH_MAX]u8 = undefined;
+        if (sys.realpath(zpath, &buf)) |resolved| {
+            if (std.mem.eql(u8, std.mem.span(resolved), "/")) return true;
+        }
+    }
+    return false;
+}
+
 fn rmRf(alloc: Allocator, path: []const u8) bool {
+    if (dangerousRecursiveRemove(alloc, path)) return false;
     const st = sys.statPath(alloc, path, false) orelse return false;
     if (sys.isDir(st.mode)) {
         const names = sys.listDir(alloc, path) orelse return false;
@@ -809,19 +1049,24 @@ fn mkdirOne(alloc: Allocator, path: []const u8, mode: u32, parents: bool) bool {
 fn appletRmdir(args: Args, alloc: Allocator) u8 {
     var rc: u8 = 0;
     var i: usize = 1;
+    var no_more = false;
     if (args.len < 2) {
         u.err("rmdir: missing operand\n");
         return 1;
     }
     while (i < args.len) : (i += 1) {
         const a = args[i];
-        if (a.len > 1 and a[0] == '-') continue;
+        if (!no_more and std.mem.eql(u8, a, "--")) {
+            no_more = true;
+            continue;
+        }
+        if (!no_more and a.len > 1 and a[0] == '-') continue;
         const z = sys.z(alloc, a) orelse continue;
-        defer alloc.free(z);
         if (sys.rmdir(z) != 0) {
             u.failPath("rmdir", a, "failed to remove");
             rc = 1;
         }
+        alloc.free(z);
     }
     return rc;
 }
@@ -891,6 +1136,19 @@ fn appletLn(args: Args, alloc: Allocator) u8 {
     defer alloc.free(ztarget);
     const zlink = sys.z(alloc, linkname) orelse return 1;
     defer alloc.free(zlink);
+
+    if (std.mem.eql(u8, target, linkname)) {
+        u.failPath("ln", target, "source and destination are the same file");
+        return 1;
+    }
+    if (sys.statPath(alloc, target, false)) |target_st| {
+        if (sys.statPath(alloc, linkname, false)) |link_st| {
+            if (statAliasesSource(&target_st, &link_st)) {
+                u.failPath("ln", target, "source and destination are the same file");
+                return 1;
+            }
+        }
+    }
 
     if (force) _ = sys.unlink(zlink);
 
@@ -987,22 +1245,33 @@ fn isModeArg(a: []const u8) bool {
 }
 
 fn chmodOne(alloc: Allocator, path: []const u8, spec: []const u8, recursive: bool) bool {
-    const st = sys.statPath(alloc, path, false) orelse {
+    const lstat_path = if (recursive) trimTrailingSlashes(path) else path;
+    const st = sys.statPath(alloc, lstat_path, false) orelse {
         u.failPath("chmod", path, "cannot access");
         return false;
     };
+    // In recursive mode, never chmod a symlink target. chmod(2) follows
+    // symlinks, which would otherwise let a link inside a tree alter files
+    // outside it. Non-recursive `chmod link` retains dereference semantics.
+    if (recursive and sys.isLnk(st.mode)) {
+        _ = computeMode(st.mode & 0o7777, spec) orelse {
+            u.failPath("chmod", spec, "invalid mode");
+            return false;
+        };
+        return true;
+    }
     const newmode = computeMode(st.mode & 0o7777, spec) orelse {
         u.failPath("chmod", spec, "invalid mode");
         return false;
     };
-    const z = sys.z(alloc, path) orelse return false;
+    const z = sys.z(alloc, lstat_path) orelse return false;
     defer alloc.free(z);
     var ok = sys.chmod(z, newmode) == 0;
     if (recursive and sys.isDir(st.mode)) {
-        const names = sys.listDir(alloc, path) orelse return ok;
+        const names = sys.listDir(alloc, lstat_path) orelse return ok;
         defer sys.freeNames(alloc, names);
         for (names) |nm| {
-            const child = u.pathJoin(alloc, path, nm) orelse continue;
+            const child = u.pathJoin(alloc, lstat_path, nm) orelse continue;
             defer alloc.free(child);
             if (!chmodOne(alloc, child, spec, true)) ok = false;
         }
@@ -1115,16 +1384,13 @@ fn appletChown(args: Args, alloc: Allocator) u8 {
     }
 
     const owner_spec = operands.items[0];
-    // parse owner[:group] or owner.group
+    // POSIX spelling is owner[:group]; dots are valid in user names.
     var owner_name: []const u8 = owner_spec;
     var group_name: ?[]const u8 = null;
     if (std.mem.indexOfScalar(u8, owner_spec, ':')) |ci| {
         owner_name = owner_spec[0..ci];
         const rest = owner_spec[ci + 1 ..];
         group_name = if (rest.len == 0) null else rest;
-    } else if (std.mem.indexOfScalar(u8, owner_spec, '.')) |di| {
-        owner_name = owner_spec[0..di];
-        group_name = owner_spec[di + 1 ..];
     }
 
     var uid: u32 = 0xFFFFFFFF;
@@ -1150,20 +1416,23 @@ fn appletChown(args: Args, alloc: Allocator) u8 {
 }
 
 fn chownOne(alloc: Allocator, path: []const u8, uid: u32, gid: u32, recursive: bool) bool {
-    const z = sys.z(alloc, path) orelse return false;
+    const lstat_path = if (recursive) trimTrailingSlashes(path) else path;
+    const z = sys.z(alloc, lstat_path) orelse return false;
     defer alloc.free(z);
+    if (!recursive) return sys.chown(z, uid, gid) == 0;
+
+    const st = sys.statPath(alloc, lstat_path, false) orelse return false;
+    // Recursive ownership changes must not follow symlinks outside
+    // the tree. Non-recursive `chown link` retains dereference semantics.
+    if (sys.isLnk(st.mode)) return true;
     var ok = sys.chown(z, uid, gid) == 0;
-    if (recursive) {
-        if (sys.statPath(alloc, path, false)) |st| {
-            if (sys.isDir(st.mode)) {
-                const names = sys.listDir(alloc, path) orelse return ok;
-                defer sys.freeNames(alloc, names);
-                for (names) |nm| {
-                    const child = u.pathJoin(alloc, path, nm) orelse continue;
-                    defer alloc.free(child);
-                    if (!chownOne(alloc, child, uid, gid, true)) ok = false;
-                }
-            }
+    if (sys.isDir(st.mode)) {
+        const names = sys.listDir(alloc, lstat_path) orelse return ok;
+        defer sys.freeNames(alloc, names);
+        for (names) |nm| {
+            const child = u.pathJoin(alloc, lstat_path, nm) orelse continue;
+            defer alloc.free(child);
+            if (!chownOne(alloc, child, uid, gid, true)) ok = false;
         }
     }
     return ok;
@@ -1490,14 +1759,14 @@ fn appletSeq(args: Args, alloc: Allocator) u8 {
     var inc: f64 = 1;
     var last: f64 = 1;
     if (nums.items.len == 1) {
-        last = std.fmt.parseFloat(f64, nums.items[0]) catch return 1;
+        last = parseFiniteFloat(nums.items[0]) orelse return 1;
     } else if (nums.items.len == 2) {
-        first = std.fmt.parseFloat(f64, nums.items[0]) catch return 1;
-        last = std.fmt.parseFloat(f64, nums.items[1]) catch return 1;
+        first = parseFiniteFloat(nums.items[0]) orelse return 1;
+        last = parseFiniteFloat(nums.items[1]) orelse return 1;
     } else {
-        first = std.fmt.parseFloat(f64, nums.items[0]) catch return 1;
-        inc = std.fmt.parseFloat(f64, nums.items[1]) catch return 1;
-        last = std.fmt.parseFloat(f64, nums.items[2]) catch return 1;
+        first = parseFiniteFloat(nums.items[0]) orelse return 1;
+        inc = parseFiniteFloat(nums.items[1]) orelse return 1;
+        last = parseFiniteFloat(nums.items[2]) orelse return 1;
     }
 
     var tmp: [128]u8 = undefined;
@@ -1506,23 +1775,37 @@ fn appletSeq(args: Args, alloc: Allocator) u8 {
     // integer detection for cleaner output
     const all_int = isInt(first) and isInt(inc) and isInt(last);
     if (inc > 0) {
-        while (v <= last + 1e-9) : (v += inc) {
+        while (v <= last + 1e-9) {
             emitNum(&tmp, v, all_int);
+            const next = v + inc;
+            if (!std.math.isFinite(next) or next == v) break;
+            v = next;
         }
     } else {
-        while (v >= last - 1e-9) : (v += inc) {
+        while (v >= last - 1e-9) {
             emitNum(&tmp, v, all_int);
+            const next = v + inc;
+            if (!std.math.isFinite(next) or next == v) break;
+            v = next;
         }
     }
     return 0;
 }
 
+fn parseFiniteFloat(s: []const u8) ?f64 {
+    const v = std.fmt.parseFloat(f64, s) catch return null;
+    if (!std.math.isFinite(v)) return null;
+    return v;
+}
+
 fn isInt(x: f64) bool {
-    return x == @trunc(x);
+    return std.math.isFinite(x) and x == @trunc(x);
 }
 
 fn emitNum(tmp: *[128]u8, v: f64, all_int: bool) void {
-    const s = if (all_int)
+    const int_min_f: f64 = @floatFromInt(std.math.minInt(i64));
+    const int_max_f: f64 = @floatFromInt(std.math.maxInt(i64));
+    const s = if (all_int and std.math.isFinite(v) and v >= int_min_f and v < int_max_f)
         std.fmt.bufPrint(tmp, "{d}\n", .{@as(i64, @intFromFloat(v))}) catch return
     else
         std.fmt.bufPrint(tmp, "{d}\n", .{v}) catch return;
@@ -1643,7 +1926,15 @@ fn appletGrep(args: Args, alloc: Allocator) u8 {
     if (operands.items.len == 0) operands.append(alloc, ".") catch {};
 
     for (operands.items) |path| {
-        const st = sys.statPath(alloc, path, true);
+        const st_path = trimTrailingSlashes(path);
+        const st = sys.statPath(alloc, st_path, false);
+        if (opts.recursive and st != null and sys.isLnk(st.?.mode)) {
+            // Recursive mode does not follow linked directories. Explicitly
+            // named symlinks to regular files may still be read.
+            if (sys.statPath(alloc, st_path, true)) |st_target| {
+                if (sys.isDir(st_target.mode)) continue;
+            }
+        }
         if (st != null and sys.isDir(st.?.mode)) {
             if (opts.recursive) {
                 if (grepRecursive(alloc, path, pat_eff, &opts)) rc = 0;
@@ -1652,7 +1943,7 @@ fn appletGrep(args: Args, alloc: Allocator) u8 {
             }
             continue;
         }
-        const data = u.readFile(alloc, path) orelse {
+        const data = u.readFile(alloc, st_path) orelse {
             u.failPath("grep", path, "cannot open");
             continue;
         };
@@ -1665,16 +1956,20 @@ fn appletGrep(args: Args, alloc: Allocator) u8 {
 
 fn grepRecursive(alloc: Allocator, path: []const u8, pat: []const u8, opts: *const GrepOpts) bool {
     var any = false;
-    const names = sys.listDir(alloc, path) orelse return false;
+    const scan_path = trimTrailingSlashes(path);
+    const names = sys.listDir(alloc, scan_path) orelse return false;
     defer sys.freeNames(alloc, names);
     for (names) |nm| {
         if (nm.len > 0 and nm[0] == '.') continue;
         const child = u.pathJoin(alloc, path, nm) orelse continue;
         defer alloc.free(child);
-        const st = sys.statPath(alloc, child, true) orelse continue;
+        const st = sys.statPath(alloc, child, false) orelse continue;
+        // Recursive scans do not follow symlinks, either to files or dirs.
+        // Explicitly named symlinks are still processed by appletGrep.
+        if (sys.isLnk(st.mode)) continue;
         if (sys.isDir(st.mode)) {
             if (grepRecursive(alloc, child, pat, opts)) any = true;
-        } else {
+        } else if (sys.isReg(st.mode)) {
             const data = u.readFile(alloc, child) orelse continue;
             defer alloc.free(data);
             if (grepData(alloc, data, pat, opts, child)) any = true;
@@ -1763,8 +2058,11 @@ fn appletFind(args: Args, alloc: Allocator) u8 {
 }
 
 fn findRecursive(alloc: Allocator, path: []const u8, name_pat: ?[]const u8, type_filter: ?u8) void {
-    const st = sys.statPath(alloc, path, false) orelse return;
-    const base = u.baseName(path);
+    // A trailing slash makes lstat(3) inspect a symlinked directory's target;
+    // inspect the link itself instead. Never recurse through symlinks.
+    const lstat_path = trimTrailingSlashes(path);
+    const st = sys.statPath(alloc, lstat_path, false) orelse return;
+    const base = u.baseName(lstat_path);
 
     var name_ok = true;
     if (name_pat) |pat| name_ok = u.globMatch(pat, base);
@@ -1793,6 +2091,68 @@ fn findRecursive(alloc: Allocator, path: []const u8, name_pat: ?[]const u8, type
             findRecursive(alloc, child, name_pat, type_filter);
         }
     }
+}
+
+// ============================ which ============================
+fn appletWhich(args: Args, alloc: Allocator) u8 {
+    var all = false;
+    var no_more = false;
+    var names = std.ArrayList([]const u8).empty;
+    defer names.deinit(alloc);
+
+    var i: usize = 1;
+    while (i < args.len) : (i += 1) {
+        const a = args[i];
+        if (!no_more and std.mem.eql(u8, a, "--")) {
+            no_more = true;
+        } else if (!no_more and std.mem.eql(u8, a, "-a")) {
+            all = true;
+        } else if (!no_more and a.len > 1 and a[0] == '-') {
+            // no other options; treat like no match rather than executing
+        } else names.append(alloc, a) catch {};
+    }
+    if (names.items.len == 0) {
+        u.err("which: missing command name\n");
+        return 1;
+    }
+
+    var rc: u8 = 0;
+    for (names.items) |name| {
+        if (!whichFind(alloc, name, all)) rc = 1;
+    }
+    return rc;
+}
+
+fn whichFind(alloc: Allocator, name: []const u8, all: bool) bool {
+    if (name.len == 0) return false;
+    if (std.mem.indexOfScalar(u8, name, '/') != null) {
+        if (!executableFile(alloc, name)) return false;
+        u.out(name);
+        u.out("\n");
+        return true;
+    }
+
+    var found = false;
+    const path_env_raw = sys.getenv("PATH");
+    const path_env: []const u8 = if (path_env_raw) |p| std.mem.span(p) else "/bin:/usr/bin";
+    var it = std.mem.splitScalar(u8, path_env, ':');
+    while (it.next()) |dir_raw| {
+        const dir = if (dir_raw.len == 0) "." else dir_raw;
+        const candidate = u.pathJoin(alloc, dir, name) orelse continue;
+        defer alloc.free(candidate);
+        if (!executableFile(alloc, candidate)) continue;
+        u.out(candidate);
+        u.out("\n");
+        found = true;
+        if (!all) return true;
+    }
+    return found;
+}
+
+fn executableFile(alloc: Allocator, path: []const u8) bool {
+    if (!hasAccess(alloc, path, 1)) return false;
+    const st = sys.statPath(alloc, path, true) orelse return false;
+    return sys.isReg(st.mode);
 }
 
 // ============================ test / [ ============================
@@ -2225,7 +2585,10 @@ fn signalFromName(name: []const u8) ?c_int {
     if (std.mem.startsWith(u8, nm, "SIG")) nm = nm[3..];
     for (signal_table) |e| if (std.ascii.eqlIgnoreCase(e.name, nm)) return e.num;
     // numeric
-    if (u.parseInt(nm)) |n| return @intCast(n);
+    if (u.parseInt(nm)) |n| {
+        if (n < 0 or n > std.math.maxInt(c_int)) return null;
+        return @intCast(n);
+    }
     return null;
 }
 
@@ -2235,9 +2598,12 @@ fn appletKill(args: Args, alloc: Allocator) u8 {
     defer pids.deinit(alloc);
 
     var i: usize = 1;
+    var no_more = false;
     while (i < args.len) : (i += 1) {
         const a = args[i];
-        if (std.mem.eql(u8, a, "-l")) {
+        if (!no_more and std.mem.eql(u8, a, "--")) {
+            no_more = true;
+        } else if (!no_more and std.mem.eql(u8, a, "-l")) {
             // list signal names
             for (signal_table) |e| {
                 u.out(e.name);
@@ -2245,12 +2611,22 @@ fn appletKill(args: Args, alloc: Allocator) u8 {
             }
             u.out("\n");
             return 0;
-        } else if (std.mem.eql(u8, a, "-s") and i + 1 < args.len) {
+        } else if (!no_more and std.mem.eql(u8, a, "-s")) {
+            if (i + 1 >= args.len) {
+                u.err("kill: missing signal name\n");
+                return 2;
+            }
             i += 1;
-            sig = signalFromName(args[i]) orelse sys.SIGTERM;
-        } else if (a.len > 1 and a[0] == '-') {
+            sig = signalFromName(args[i]) orelse {
+                u.failPath("kill", args[i], "invalid signal");
+                return 2; // Never silently fall back to SIGTERM.
+            };
+        } else if (!no_more and a.len > 1 and a[0] == '-') {
             // -SIGNAL or -NUM
-            sig = signalFromName(a[1..]) orelse sig;
+            sig = signalFromName(a[1..]) orelse {
+                u.failPath("kill", a[1..], "invalid signal");
+                return 2;
+            };
         } else pids.append(alloc, a) catch {};
     }
 
@@ -2260,12 +2636,18 @@ fn appletKill(args: Args, alloc: Allocator) u8 {
     }
     var rc: u8 = 0;
     for (pids.items) |pidstr| {
-        const pid = u.parseInt(pidstr) orelse {
+        const pid_i = u.parseInt(pidstr) orelse {
             u.failPath("kill", pidstr, "invalid pid");
             rc = 1;
             continue;
         };
-        if (sys.kill(@intCast(pid), sig) != 0) {
+        if (pid_i < std.math.minInt(c_int) or pid_i > std.math.maxInt(c_int)) {
+            u.failPath("kill", pidstr, "invalid pid");
+            rc = 1;
+            continue;
+        }
+        const pid: c_int = @intCast(pid_i);
+        if (sys.kill(pid, sig) != 0) {
             u.failPath("kill", pidstr, "no such process");
             rc = 1;
         }
@@ -2511,7 +2893,8 @@ fn appletFold(args: Args, alloc: Allocator) u8 {
                 continue;
             }
             while (pos < ln.len) {
-                const end = @min(pos + width, ln.len);
+                const take = @min(width, ln.len - pos);
+                const end = pos + take;
                 u.out(ln[pos..end]);
                 u.out("\n");
                 pos = end;
@@ -2835,8 +3218,81 @@ fn appletStrings(args: Args, alloc: Allocator) u8 {
     return rc;
 }
 
+// ============================ cmp ============================
+fn appletCmp(args: Args, alloc: Allocator) u8 {
+    var quiet = false;
+    var list = false;
+    var no_more = false;
+    var operands = std.ArrayList([]const u8).empty;
+    defer operands.deinit(alloc);
+
+    var i: usize = 1;
+    while (i < args.len) : (i += 1) {
+        const a = args[i];
+        if (!no_more and a.len > 1 and a[0] == '-') {
+            if (std.mem.eql(u8, a, "--")) {
+                no_more = true;
+            } else {
+                var j: usize = 1;
+                while (j < a.len) : (j += 1) switch (a[j]) {
+                    's', 'q' => quiet = true,
+                    'l' => list = true,
+                    else => {},
+                };
+            }
+        } else operands.append(alloc, a) catch {};
+    }
+
+    if (operands.items.len < 2) {
+        u.err("cmp: missing operand\n");
+        return 2;
+    }
+    const path1 = operands.items[0];
+    const path2 = operands.items[1];
+    const data1 = readOne(alloc, path1) orelse {
+        u.failPath("cmp", path1, "cannot open");
+        return 2;
+    };
+    defer alloc.free(data1);
+    const data2 = readOne(alloc, path2) orelse {
+        u.failPath("cmp", path2, "cannot open");
+        return 2;
+    };
+    defer alloc.free(data2);
+
+    if (std.mem.eql(u8, data1, data2)) return 0;
+    if (quiet) return 1;
+
+    const common = @min(data1.len, data2.len);
+    if (list) {
+        var k: usize = 0;
+        while (k < common) : (k += 1) {
+            if (data1[k] != data2[k]) {
+                u.outf("{d} {o} {o}\n", .{ k + 1, data1[k], data2[k] });
+            }
+        }
+        return 1;
+    }
+
+    var diff_at: usize = common;
+    var k: usize = 0;
+    while (k < common) : (k += 1) {
+        if (data1[k] != data2[k]) {
+            diff_at = k;
+            break;
+        }
+    }
+    var line: usize = 1;
+    k = 0;
+    while (k < diff_at) : (k += 1) {
+        if (data1[k] == '\n') line += 1;
+    }
+    u.outf("{s} {s} differ: byte {d}, line {d}\n", .{ path1, path2, diff_at + 1, line });
+    return 1;
+}
+
 // ============================ checksums ============================
-const ChecksumKind = enum { md5, sha1, sha256 };
+const ChecksumKind = enum { md5, sha1, sha256, sha512 };
 
 fn checksumApplet(args: Args, alloc: Allocator, kind: ChecksumKind, prog: []const u8) u8 {
     var operands = std.ArrayList([]const u8).empty;
@@ -2861,8 +3317,8 @@ fn checksumApplet(args: Args, alloc: Allocator, kind: ChecksumKind, prog: []cons
 }
 
 fn printChecksum(kind: ChecksumKind, data: []const u8, name: []const u8) void {
-    var raw: [32]u8 = undefined;
-    var hexbuf: [64]u8 = undefined;
+    var raw: [64]u8 = undefined;
+    var hexbuf: [128]u8 = undefined;
     var nbytes: usize = 0;
     switch (kind) {
         .md5 => {
@@ -2889,6 +3345,14 @@ fn printChecksum(kind: ChecksumKind, data: []const u8, name: []const u8) void {
             @memcpy(raw[0..32], d[0..32]);
             nbytes = 32;
         },
+        .sha512 => {
+            var h = crypto.hash.sha2.Sha512.init(.{});
+            h.update(data);
+            var d: [64]u8 = undefined;
+            h.final(&d);
+            @memcpy(raw[0..64], d[0..64]);
+            nbytes = 64;
+        },
     }
     const hex = hexEncode(hexbuf[0..], raw[0..nbytes]);
     u.outf("{s}  {s}\n", .{ hex, name });
@@ -2911,6 +3375,9 @@ fn appletSha1sum(args: Args, alloc: Allocator) u8 {
 }
 fn appletSha256sum(args: Args, alloc: Allocator) u8 {
     return checksumApplet(args, alloc, .sha256, "sha256sum");
+}
+fn appletSha512sum(args: Args, alloc: Allocator) u8 {
+    return checksumApplet(args, alloc, .sha512, "sha512sum");
 }
 
 // ============================ stat ============================
@@ -3018,14 +3485,15 @@ const DuCtx = struct {
 
 fn duRecursive(ctx: *DuCtx, path: []const u8, is_root: bool) u64 {
     const alloc = ctx.alloc;
-    const st = sys.statPath(alloc, path, false) orelse return 0;
+    const scan_path = trimTrailingSlashes(path);
+    const st = sys.statPath(alloc, scan_path, false) orelse return 0;
     // blocks in 512 units; apparent uses size for files
     var self_blocks: u64 = if (ctx.apparent) @intCast(@max(st.size, 0)) else @intCast(@max(st.blocks, 0));
     if (sys.isDir(st.mode)) {
-        const names = sys.listDir(alloc, path) orelse return self_blocks;
+        const names = sys.listDir(alloc, scan_path) orelse return self_blocks;
         defer sys.freeNames(alloc, names);
         for (names) |nm| {
-            const child = u.pathJoin(alloc, path, nm) orelse continue;
+            const child = u.pathJoin(alloc, scan_path, nm) orelse continue;
             defer alloc.free(child);
             const child_total = duRecursive(ctx, child, false);
             self_blocks += child_total;
@@ -3112,14 +3580,16 @@ fn appletMktemp(args: Args, alloc: Allocator) u8 {
 
 // ============================ unlink ============================
 fn appletUnlink(args: Args, alloc: Allocator) u8 {
-    if (args.len < 2) {
+    const path_idx: usize = if (args.len >= 2 and std.mem.eql(u8, args[1], "--")) 2 else 1;
+    if (args.len <= path_idx) {
         u.err("unlink: missing operand\n");
         return 1;
     }
-    const z = sys.z(alloc, args[1]) orelse return 1;
+    const path = args[path_idx];
+    const z = sys.z(alloc, path) orelse return 1;
     defer alloc.free(z);
     if (sys.unlink(z) != 0) {
-        u.failPath("unlink", args[1], "cannot unlink");
+        u.failPath("unlink", path, "cannot unlink");
         return 1;
     }
     return 0;
@@ -3133,11 +3603,11 @@ fn appletMkfifo(args: Args, alloc: Allocator) u8 {
         const a = args[i];
         if (a.len > 1 and a[0] == '-') continue;
         const z = sys.z(alloc, a) orelse continue;
-        defer alloc.free(z);
         if (sys.mkfifo(z, 0o666) != 0) {
             u.failPath("mkfifo", a, "cannot create fifo");
             rc = 1;
         }
+        alloc.free(z);
     }
     return rc;
 }
@@ -3168,20 +3638,21 @@ fn appletChgrp(args: Args, alloc: Allocator) u8 {
 }
 
 fn chgrpOne(alloc: Allocator, path: []const u8, gid: u32, recursive: bool) bool {
-    const z = sys.z(alloc, path) orelse return false;
+    const lstat_path = if (recursive) trimTrailingSlashes(path) else path;
+    const z = sys.z(alloc, lstat_path) orelse return false;
     defer alloc.free(z);
+    if (!recursive) return sys.chown(z, 0xFFFFFFFF, gid) == 0; // uid -1 unchanged
+
+    const st = sys.statPath(alloc, lstat_path, false) orelse return false;
+    if (sys.isLnk(st.mode)) return true; // never follow symlinks in recursive mode
     var ok = sys.chown(z, 0xFFFFFFFF, gid) == 0; // uid -1 unchanged
-    if (recursive) {
-        if (sys.statPath(alloc, path, false)) |st| {
-            if (sys.isDir(st.mode)) {
-                const names = sys.listDir(alloc, path) orelse return ok;
-                defer sys.freeNames(alloc, names);
-                for (names) |nm| {
-                    const child = u.pathJoin(alloc, path, nm) orelse continue;
-                    defer alloc.free(child);
-                    if (!chgrpOne(alloc, child, gid, true)) ok = false;
-                }
-            }
+    if (sys.isDir(st.mode)) {
+        const names = sys.listDir(alloc, lstat_path) orelse return ok;
+        defer sys.freeNames(alloc, names);
+        for (names) |nm| {
+            const child = u.pathJoin(alloc, lstat_path, nm) orelse continue;
+            defer alloc.free(child);
+            if (!chgrpOne(alloc, child, gid, true)) ok = false;
         }
     }
     return ok;
@@ -3218,13 +3689,26 @@ fn appletKillall(args: Args, alloc: Allocator) u8 {
     var sig: c_int = sys.SIGTERM;
     var target: ?[]const u8 = null;
     var i: usize = 1;
+    var no_more = false;
     while (i < args.len) : (i += 1) {
         const a = args[i];
-        if (std.mem.eql(u8, a, "-s") and i + 1 < args.len) {
+        if (!no_more and std.mem.eql(u8, a, "--")) {
+            no_more = true;
+        } else if (!no_more and std.mem.eql(u8, a, "-s")) {
+            if (i + 1 >= args.len) {
+                u.err("killall: missing signal name\n");
+                return 2;
+            }
             i += 1;
-            sig = signalFromName(args[i]) orelse sys.SIGTERM;
-        } else if (a.len > 1 and a[0] == '-') {
-            sig = signalFromName(a[1..]) orelse sig;
+            sig = signalFromName(args[i]) orelse {
+                u.failPath("killall", args[i], "invalid signal");
+                return 2;
+            };
+        } else if (!no_more and a.len > 1 and a[0] == '-') {
+            sig = signalFromName(a[1..]) orelse {
+                u.failPath("killall", a[1..], "invalid signal");
+                return 2;
+            };
         } else target = a;
     }
     const name = target orelse {
@@ -3313,11 +3797,19 @@ fn exprParse(tokens: []const [:0]const u8, pos: *usize, min_prec: i32) ?i64 {
         pos.* += 1;
         var rhs = exprParse(tokens, pos, prec + 1) orelse return null;
         // comparison/string ops on raw strings simplified to integer compare
-        if (std.mem.eql(u8, op, "+")) lhs += rhs else if (std.mem.eql(u8, op, "-")) lhs -= rhs else if (std.mem.eql(u8, op, "*")) lhs *= rhs else if (std.mem.eql(u8, op, "/")) {
+        if (std.mem.eql(u8, op, "+")) {
+            lhs = std.math.add(i64, lhs, rhs) catch return null;
+        } else if (std.mem.eql(u8, op, "-")) {
+            lhs = std.math.sub(i64, lhs, rhs) catch return null;
+        } else if (std.mem.eql(u8, op, "*")) {
+            lhs = std.math.mul(i64, lhs, rhs) catch return null;
+        } else if (std.mem.eql(u8, op, "/")) {
             if (rhs == 0) return null;
+            if (lhs == std.math.minInt(i64) and rhs == -1) return null;
             lhs = @divTrunc(lhs, rhs);
         } else if (std.mem.eql(u8, op, "%")) {
             if (rhs == 0) return null;
+            if (lhs == std.math.minInt(i64) and rhs == -1) return null;
             lhs = @mod(lhs, rhs);
         } else if (std.mem.eql(u8, op, "<")) lhs = boolInt(lhs < rhs) else if (std.mem.eql(u8, op, "<=")) lhs = boolInt(lhs <= rhs) else if (std.mem.eql(u8, op, ">")) lhs = boolInt(lhs > rhs) else if (std.mem.eql(u8, op, ">=")) lhs = boolInt(lhs >= rhs) else if (std.mem.eql(u8, op, "=") or std.mem.eql(u8, op, "==")) lhs = boolInt(lhs == rhs) else if (std.mem.eql(u8, op, "!=")) lhs = boolInt(lhs != rhs) else if (std.mem.eql(u8, op, "&")) {
             lhs = if (lhs != 0 and rhs != 0) lhs else 0;
@@ -3357,11 +3849,21 @@ fn appletXargs(args: Args, alloc: Allocator) u8 {
         const a = args[i];
         if (std.mem.eql(u8, a, "-0")) {
             delim = 0;
-        } else if (std.mem.eql(u8, a, "-n") and i + 1 < args.len) {
+        } else if (std.mem.eql(u8, a, "-n")) {
+            if (i + 1 >= args.len) {
+                u.err("xargs: -n requires a number\n");
+                return 1;
+            }
             i += 1;
-            max_per = u.parseUint(args[i]) orelse null;
+            max_per = u.parseUint(args[i]) orelse {
+                u.failPath("xargs", args[i], "invalid number");
+                return 1;
+            };
         } else if (std.mem.startsWith(u8, a, "-n") and a.len > 2) {
-            max_per = u.parseUint(a[2..]) orelse null;
+            max_per = u.parseUint(a[2..]) orelse {
+                u.failPath("xargs", a[2..], "invalid number");
+                return 1;
+            };
         } else if (a.len > 1 and a[0] == '-') {
             // unknown flag; ignore
         } else {
@@ -3400,7 +3902,14 @@ fn appletXargs(args: Args, alloc: Allocator) u8 {
     }
 
     var rc: u8 = 0;
+    if (max_per) |n| {
+        if (n == 0) {
+            u.err("xargs: -n must be at least 1\n");
+            return 1;
+        }
+    }
     const per = max_per orelse (if (tokens.items.len == 0) @as(usize, 1) else tokens.items.len);
+    if (per == 0) return 1; // defensive; -n 0 is rejected above
 
     // run in batches
     var pos: usize = 0;
@@ -3449,7 +3958,7 @@ pub const applets = [_]Applet{
     .{ .name = "uname", .kind = .c, .func_c = zbox_applet_uname, .help = "System information" },
     .{ .name = "hostname", .kind = .c, .func_c = zbox_applet_hostname, .help = "Print hostname" },
     .{ .name = "whoami", .kind = .c, .func_c = zbox_applet_whoami, .help = "Print current user" },
-    .{ .name = "date", .kind = .c, .func_c = zbox_applet_date, .help = "Print/set date and time" },
+    .{ .name = "date", .kind = .c, .func_c = zbox_applet_date, .help = "Print date and time" },
     .{ .name = "printenv", .kind = .c, .func_c = zbox_applet_printenv, .help = "Print environment" },
 
     // --- Zig applets ---
@@ -3478,6 +3987,7 @@ pub const applets = [_]Applet{
     .{ .name = "sync", .func_zig = appletSync, .help = "Flush filesystem buffers" },
     .{ .name = "grep", .func_zig = appletGrep, .help = "Match lines in text" },
     .{ .name = "find", .func_zig = appletFind, .help = "Search filesystem" },
+    .{ .name = "which", .func_zig = appletWhich, .help = "Locate executables in PATH" },
     .{ .name = "test", .func_zig = appletTest, .help = "Evaluate conditional expression" },
     .{ .name = "[", .func_zig = appletTest, .help = "Evaluate conditional expression" },
     .{ .name = "sort", .func_zig = appletSort, .help = "Sort lines" },
@@ -3495,10 +4005,12 @@ pub const applets = [_]Applet{
     .{ .name = "cut", .func_zig = appletCut, .help = "Select fields/characters" },
     .{ .name = "paste", .func_zig = appletPaste, .help = "Merge lines of files" },
     .{ .name = "base64", .func_zig = appletBase64, .help = "Base64 encode/decode" },
+    .{ .name = "cmp", .func_zig = appletCmp, .help = "Compare files byte by byte" },
     .{ .name = "strings", .func_zig = appletStrings, .help = "Print printable strings" },
     .{ .name = "md5sum", .func_zig = appletMd5sum, .help = "MD5 checksum" },
     .{ .name = "sha1sum", .func_zig = appletSha1sum, .help = "SHA-1 checksum" },
     .{ .name = "sha256sum", .func_zig = appletSha256sum, .help = "SHA-256 checksum" },
+    .{ .name = "sha512sum", .func_zig = appletSha512sum, .help = "SHA-512 checksum" },
     .{ .name = "stat", .func_zig = appletStat, .help = "Display file status" },
     .{ .name = "du", .func_zig = appletDu, .help = "Disk usage" },
     .{ .name = "df", .func_zig = appletDf, .help = "Filesystem usage" },

@@ -52,6 +52,10 @@ pub extern fn getcwd(buf: [*]u8, size: usize) ?[*:0]u8;
 pub extern fn kill(pid: c_int, sig: c_int) c_int;
 pub extern fn execvp(file: [*:0]const u8, argv: [*:null]?[*:0]const u8) c_int;
 pub extern fn sync() void;
+
+// errno access for Linux; used by applets that must distinguish error kinds.
+pub extern fn __errno_location() *c_int;
+pub const EXDEV: c_int = 18; // Linux: cross-device link / rename
 pub extern fn getpid() c_int;
 pub extern fn getuid() c_uint;
 pub extern fn geteuid() c_uint;
@@ -177,7 +181,7 @@ pub fn getUid(alloc: std.mem.Allocator, name: []const u8) ?u32 {
     const zname = alloc.dupeSentinel(u8, name, 0) catch return null;
     defer alloc.free(zname);
     const v = zbox_get_uid(zname.ptr);
-    if (v < 0) return null;
+    if (v < 0 or v > 4_294_967_294) return null; // Linux uid_t max; (uid_t)-1 is reserved
     return @intCast(v);
 }
 
@@ -185,7 +189,7 @@ pub fn getGid(alloc: std.mem.Allocator, name: []const u8) ?u32 {
     const zname = alloc.dupeSentinel(u8, name, 0) catch return null;
     defer alloc.free(zname);
     const v = zbox_get_gid(zname.ptr);
-    if (v < 0) return null;
+    if (v < 0 or v > 4_294_967_294) return null; // Linux gid_t max; (gid_t)-1 is reserved
     return @intCast(v);
 }
 

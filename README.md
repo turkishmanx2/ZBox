@@ -10,7 +10,7 @@ kullanıcı-uzayı (userspace) araç kutusudur. **Zig** dili ile yazılmıştır
 
 ...tek bir `zbox` ikili dosyası (binary) içinde birleştirilir.
 
-> Durum: **v0.1.0**.
+> Durum: **v0.1.2**.
 
 ## Derleme
 
@@ -48,7 +48,7 @@ ZBox seçenekler:
 ```sh
 zbox --list          # tüm applet'leri listele
 zbox --help          # kullanım
-zbox --version       # sürüm (ZBox 0.1.0)
+zbox --version       # sürüm (ZBox 0.1.2)
 zbox --install DIR   # tüm applet'ler için DIR içinde symlink'ler oluştur
 ```
 
@@ -93,7 +93,7 @@ sh scripts/verify-static.sh               # `ldd` static kontrolü + smoke test
 > `-Dstatic`, sistemde `libc.a` gerekir) ya da `zig build static` kullanın.
 > **musl** hedefi dinamik ve statik çalışır; musl statik varsayılandır.
 
-## Applet'ler (v0.1.0, 67 applet)
+## Applet'ler (v0.1.2, 70 applet)
 
 **Dosya/dizin:** `cat` `cp` `ls` `ln` `mkdir` `mv` `pwd` `readlink`
 `realpath` `rm` `rmdir` `sync` `touch` `chmod` `chown` `chgrp`
@@ -101,9 +101,9 @@ sh scripts/verify-static.sh               # `ldd` static kontrolü + smoke test
 
 **Metin/akış:** `echo` `printf` `head` `tail` `wc` `grep` `sort` `uniq`
 `tr` `tee` `seq` `clear` `tac` `rev` `nl` `fold` `cut` `paste` `base64`
-`strings`
+`cmp` `strings`
 
-**Checksum:** `md5sum` `sha1sum` `sha256sum`
+**Checksum:** `md5sum` `sha1sum` `sha256sum` `sha512sum`
 
 **Sistem/çevre:** `true` `false` `sleep` `yes` `uname` `hostname` `whoami`
 `id` `env` `printenv` `date` `kill` `killall` `sync` `nproc` `tty`
@@ -112,7 +112,7 @@ sh scripts/verify-static.sh               # `ldd` static kontrolü + smoke test
 
 **Yol:** `basename` `dirname`
 
-**Arama/test:** `find` `test` `[`
+**Arama/test:** `find` `which` `test` `[`
 
 **C ile yazılan applet'ler:** `true` `false` `yes` `sleep` `basename`
 `dirname` `uname` `hostname` `whoami` `date` `printenv` (geri kalanı Zig).
@@ -120,7 +120,7 @@ sh scripts/verify-static.sh               # `ldd` static kontrolü + smoke test
 Tam liste: `zbox --list`. `test`/`[` temel dosya/string/sayı testlerini
 destekler; `chmod` octal + basit sembolik modlar; `grep` substring eşleme
 (henüz regex motoru yok); `find` `-name` (glob) + `-type`; `kill` sinyal
-adları/numaraları; checksum'lar Zig `std.crypto` ile (MD5/SHA-1/SHA-256);
+adları/numaraları; checksum'lar Zig `std.crypto` ile (MD5/SHA-1/SHA-256/SHA-512);
 `xargs` `fork`+`execvp`+`waitpid`.
 
 ## Mimari

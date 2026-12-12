@@ -3,6 +3,8 @@
 #include "zbox.h"
 
 #include <errno.h>
+#include <limits.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -30,25 +32,44 @@ int zbox_applet_yes(int argc, char **argv) {
 
 /* ---------- sleep ---------- */
 static int parse_duration(const char *s, struct timespec *ts) {
-    /* accepts N or N.N (seconds); integer-only suffix handling kept simple */
-    double secs = strtod(s, NULL);
-    if (secs < 0) secs = 0;
+    /* accepts N or N.N (seconds); rejects invalid, negative, and NaN/Inf. */
+    char *end = NULL;
+    errno = 0;
+    double secs = strtod(s, &end);
+    if (end == s || !end || *end != '\0' || errno == ERANGE ||
+        !isfinite(secs) || secs < 0 || secs >= (double)LLONG_MAX) return -1;
     ts->tv_sec = (time_t)secs;
-    ts->tv_nsec = (long)((secs - (double)ts->tv_sec) * 1e9);
+    long nsec = (long)((secs - (double)ts->tv_sec) * 1e9);
+    if (nsec < 0) nsec = 0;
+    if (nsec > 999999999L) nsec = 999999999L;
+    ts->tv_nsec = nsec;
     return 0;
 }
 
 int zbox_applet_sleep(int argc, char **argv) {
     struct timespec total = {0, 0};
+    if (argc < 2) { fprintf(stderr, "usage: sleep SECONDS...\n"); return 1; }
     for (int i = 1; i < argc; i++) {
         struct timespec t;
-        parse_duration(argv[i], &t);
-        total.tv_sec += t.tv_sec;
-        total.tv_nsec += t.tv_nsec;
+        if (parse_duration(argv[i], &t) != 0) {
+            fprintf(stderr, "sleep: invalid duration '%s'\n", argv[i]);
+            return 1;
+        }
+        /* Normalize per addition; reject time_t overflow. */
+        long carry = (total.tv_nsec + t.tv_nsec) / 1000000000L;
+        long new_nsec = (total.tv_nsec + t.tv_nsec) % 1000000000L;
+        if (t.tv_sec > LLONG_MAX - total.tv_sec - carry) {
+            fprintf(stderr, "sleep: total duration is too large\n");
+            return 1;
+        }
+        total.tv_sec += t.tv_sec + carry;
+        total.tv_nsec = new_nsec;
     }
-    total.tv_sec += total.tv_nsec / 1000000000L;
-    total.tv_nsec %= 1000000000L;
-    while (nanosleep(&total, &total) != 0 && errno == EINTR) { /* resume */ }
+    while (nanosleep(&total, &total) != 0) {
+        if (errno == EINTR) continue;
+        perror("sleep");
+        return 1;
+    }
     return 0;
 }
 
@@ -182,16 +203,29 @@ int zbox_applet_date(int argc, char **argv) {
 
 /* ---------- printenv ---------- */
 int zbox_applet_printenv(int argc, char **argv) {
+    int first = 1;
     if (argc < 2) {
         for (char **e = environ; e && *e; e++) puts(*e);
         return 0;
     }
-    size_t klen = strlen(argv[1]);
-    for (char **e = environ; e && *e; e++) {
-        if (strncmp(*e, argv[1], klen) == 0 && (*e)[klen] == '=') {
-            puts(*e + klen + 1);
-            return 0;
-        }
+    if (argc >= 2 && strcmp(argv[1], "--") == 0) first = 2;
+    if (first >= argc) {
+        for (char **e = environ; e && *e; e++) puts(*e);
+        return 0;
     }
-    return 1; /* not found */
+
+    int rc = 0;
+    for (int i = first; i < argc; i++) {
+        size_t klen = strlen(argv[i]);
+        int found = 0;
+        for (char **e = environ; e && *e; e++) {
+            if (strncmp(*e, argv[i], klen) == 0 && (*e)[klen] == '=') {
+                puts(*e + klen + 1);
+                found = 1;
+                break;
+            }
+        }
+        if (!found) rc = 1;
+    }
+    return rc;
 }

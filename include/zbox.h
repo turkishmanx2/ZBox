@@ -14,7 +14,7 @@
 extern "C" {
 #endif
 
-#define ZBOX_VERSION "0.1.0"
+#define ZBOX_VERSION "0.1.2"
 
 /* Flat, layout-stable view of struct stat. All times are Unix seconds/nsec. */
 typedef struct {

@@ -197,34 +197,82 @@ char *zbox_user_name(unsigned int uid, char *buf, size_t bufsiz) {
     return NULL;
 }
 
+static int copy_fd_contents(int in_fd, int out_fd) {
+    char buf[65536];
+    for (;;) {
+        ssize_t n = read(in_fd, buf, sizeof(buf));
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (n == 0) return 0;
+        ssize_t off = 0;
+        while (off < n) {
+            ssize_t w = write(out_fd, buf + off, (size_t)(n - off));
+            if (w < 0) {
+                if (errno == EINTR) continue;
+                return -1;
+            }
+            if (w == 0) return -1;
+            off += w;
+        }
+    }
+}
+
 int zbox_copy_file(const char *src, const char *dst) {
-    int in = open(src, O_RDONLY);
+    /* Non-blocking open is harmless for regular files and avoids blocking on
+       FIFOs; only regular-file inputs are accepted. */
+    int in = open(src, O_RDONLY | O_NONBLOCK);
     if (in < 0) return -1;
 
     struct stat st;
     mode_t mode = 0666;
-    if (fstat(in, &st) == 0) mode = st.st_mode & 07777;
-
-    int out = open(dst, O_WRONLY | O_CREAT | O_TRUNC, mode);
-    if (out < 0) { close(in); return -1; }
-
-    char buf[65536];
-    ssize_t n;
-    int rc = 0;
-    while ((n = read(in, buf, sizeof(buf))) > 0) {
-        ssize_t off = 0;
-        while (off < n) {
-            ssize_t w = write(out, buf + off, (size_t)(n - off));
-            if (w < 0) { rc = -1; goto done; }
-            off += w;
-        }
+    int have_src_stat = fstat(in, &st) == 0;
+    if (have_src_stat) mode = st.st_mode & 0777;
+    if (!have_src_stat || !S_ISREG(st.st_mode)) {
+        close(in);
+        return -1;
     }
-    if (n < 0) rc = -1;
-done:
-    /* best-effort preserve permissions */
-    (void)fchmod(out, mode);
+
+    /* Never truncate an alias of the input (same inode / symlink / hardlink). */
+    struct stat dst_st;
+    if (have_src_stat && stat(dst, &dst_st) == 0 &&
+        st.st_dev == dst_st.st_dev && st.st_ino == dst_st.st_ino) {
+        close(in);
+        return -1;
+    }
+
+    int out = -1;
+    int tmp = -1;
+    int rc = -1;
+    int tmp_created = 0;
+    char tmp_path[] = "/tmp/zbox-copy-XXXXXX";
+
+    /* First drain the source into a temporary file. A source read error must
+       not truncate an existing destination. */
+    tmp = mkstemp(tmp_path);
+    if (tmp < 0) goto done;
+    tmp_created = 1;
+    if (copy_fd_contents(in, tmp) != 0) goto done;
     close(in);
-    close(out);
+    in = -1;
+    if (lseek(tmp, 0, SEEK_SET) < 0) goto done;
+
+    out = open(dst, O_WRONLY | O_CREAT | O_TRUNC, mode);
+    if (out < 0) goto done;
+    if (copy_fd_contents(tmp, out) != 0) goto done;
+
+    /* Apply safe permissions; never propagate setuid/setgid/sticky bits. */
+    if (fchmod(out, mode) != 0) goto done;
+    if (close(out) != 0) { out = -1; goto done; }
+    out = -1;
+    rc = 0;
+
+done:
+    if (in >= 0) close(in);
+    if (tmp >= 0) close(tmp);
+    if (out >= 0) close(out);
+    if (tmp_created) unlink(tmp_path);
     return rc;
 }
 
